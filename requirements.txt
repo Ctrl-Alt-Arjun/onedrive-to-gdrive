@@ -1,0 +1,5 @@
+msal>=1.28
+requests>=2.31
+google-api-python-client>=2.130
+google-auth>=2.29
+google-auth-oauthlib>=1.2

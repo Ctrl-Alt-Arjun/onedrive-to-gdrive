@@ -1,0 +1,11 @@
+# secrets and sign-in tokens
+config.json
+client_secret.json
+.ms_token_cache.json
+.google_token.json
+# run state
+transfer_state.db
+failed.log
+.tmp/
+.venv/
+__pycache__/

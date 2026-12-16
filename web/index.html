@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; frame-src https://accounts.google.com/gsi/; connect-src https:; img-src 'self' data:">
+  <meta name="referrer" content="no-referrer">
+  <title>OneDrive to Google Drive</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="banner" class="banner" hidden>
+    <span id="banner-text"></span>
+    <button id="banner-btn" class="btn primary"></button>
+  </div>
+
+  <main>
+    <header>
+      <h1>Copy your OneDrive to Google&nbsp;Drive</h1>
+      <p class="lede">Your files go straight from Microsoft to Google through this browser tab. Nothing is stored anywhere else, and nothing in your OneDrive is changed or deleted.</p>
+    </header>
+
+    <div id="setup-error" class="notice error" hidden></div>
+
+    <section class="card" id="step-ms">
+      <div class="step-head"><span class="num">1</span><h2>Connect OneDrive</h2></div>
+      <p class="status" id="ms-status">Sign in with your Microsoft account.</p>
+      <button id="ms-btn" class="btn primary">Sign in to OneDrive</button>
+    </section>
+
+    <section class="card" id="step-g">
+      <div class="step-head"><span class="num">2</span><h2>Connect Google Drive</h2></div>
+      <p class="status" id="g-status">Sign in with your Google account.</p>
+      <button id="g-btn" class="btn primary">Sign in to Google</button>
+    </section>
+
+    <section class="card" id="step-pick">
+      <div class="step-head"><span class="num">3</span><h2>Choose what to copy</h2></div>
+      <label for="source">From OneDrive</label>
+      <select id="source" disabled><option>Connect both accounts first</option></select>
+      <label for="dest">Into this Google Drive folder</label>
+      <input id="dest" type="text" value="From OneDrive" maxlength="100">
+      <button id="scan-btn" class="btn" disabled>Check what will be copied</button>
+      <div id="scan-result" class="result" hidden></div>
+    </section>
+
+    <section class="card" id="step-copy">
+      <div class="step-head"><span class="num">4</span><h2>Copy</h2></div>
+      <button id="start-btn" class="btn primary big" disabled>Start copying</button>
+      <div id="progress" hidden>
+        <div class="bar"><div id="bar-fill"></div></div>
+        <p id="progress-text" class="status"></p>
+        <ul id="current" class="current"></ul>
+        <p class="hint" id="keep-open">Keep this tab open until it finishes. If it stops (closed tab, lost connection, laptop asleep), open this page again and press Start: it carries on where it left off.</p>
+      </div>
+      <details id="failed-box" hidden><summary id="failed-sum"></summary><ul id="failed-list"></ul></details>
+      <details id="skipped-box" hidden><summary id="skipped-sum"></summary><ul id="skipped-list"></ul></details>
+    </section>
+
+    <footer>
+      <p>Not copied: OneNote notebooks (export them from OneNote) and files other people shared with you.</p>
+    </footer>
+  </main>
+
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
