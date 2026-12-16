@@ -600,17 +600,20 @@ function render() {
     const ready = !!(ms.user && g.email);
     $("step-ms").classList.toggle("done", !!ms.user);
     $("step-g").classList.toggle("done", !!g.email);
-    $("source").disabled = !ready || run.running;
-    $("dest").disabled = !ready || run.running;
-    $("scan-btn").disabled = !ready || run.running;
+    const busy = run.running || run.scanning;
+    $("source").disabled = !ready || busy;
+    $("dest").disabled = !ready || busy;
+    $("scan-btn").disabled = !ready || busy;
 
     const remaining = run.files.filter((f) => !f.done).length;
     const startBtn = $("start-btn");
-    startBtn.disabled = !run.scope || (!run.running && remaining === 0) || (run.running && run.stop);
-    startBtn.textContent = run.running ? (run.stop ? "Pausing after current files…" : "Pause")
+    startBtn.disabled = run.scanning || !run.scope || (!run.running && remaining === 0) || (run.running && run.stop);
+    startBtn.textContent = run.scanning ? "Checking your files first… please wait"
+      : !run.scope ? "Press “Check what will be copied” first"
+      : run.running ? (run.stop ? "Pausing after current files…" : "Pause")
       : run.done || run.failed.length ? (remaining ? `Resume (${remaining} files left)` : "All done") : "Start copying";
 
-    if (!run.scope) return;
+    if (!run.scope || run.scanning) return;
     $("progress").hidden = false;
     const pct = run.total ? (run.sent / run.total) * 100 : (remaining ? 0 : 100);
     $("bar-fill").style.width = `${Math.min(100, pct)}%`;
@@ -641,7 +644,7 @@ async function afterMsConnected() {
   const [me, root, kids] = await Promise.all([
     graph("/me?$select=id,displayName,userPrincipalName"),
     graph("/me/drive/root?$select=id"),
-    graph("/me/drive/root/children?$top=999&$select=id,name,folder,package"),
+    graph("/me/drive/root/children?$top=999&$select=id,name,folder,package,remoteItem"),
   ]);
   ms.user = me;
   const who = me.displayName || me.userPrincipalName || "your account";
@@ -652,7 +655,7 @@ async function afterMsConnected() {
 
   const sel = $("source");
   const opts = [new Option("Everything in OneDrive", root.id)];
-  for (const k of kids.value || []) if (k.folder && !k.package) opts.push(new Option(`📁 ${k.name}`, k.id));
+  for (const k of kids.value || []) if (k.folder && !k.package && !k.remoteItem) opts.push(new Option(`📁 ${k.name}`, k.id));
   sel.replaceChildren(...opts);
   resetRun();
 }
@@ -689,6 +692,8 @@ async function onScan() {
   resetRun();
   const btn = $("scan-btn"), out = $("scan-result");
   btn.disabled = true;
+  run.scanning = true;
+  render();
   out.hidden = false;
   out.textContent = "Looking through your OneDrive…";
   try {
@@ -723,6 +728,7 @@ async function onScan() {
     run.scope = null;
     out.textContent = `Couldn't check your files: ${e.message}`;
   }
+  run.scanning = false;
   render();
 }
 
