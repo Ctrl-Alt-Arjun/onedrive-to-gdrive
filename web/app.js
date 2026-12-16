@@ -15,8 +15,11 @@ const G_API = "https://www.googleapis.com/drive/v3";
 const G_UPLOAD = "https://www.googleapis.com/upload/drive/v3/files";
 const FOLDER_MIME = "application/vnd.google-apps.folder";
 const MOBILE = matchMedia("(pointer: coarse)").matches;
-const CHUNK = (MOBILE ? 8 : 16) * 1024 * 1024; // multiple of 256 KB, as Google requires
-const WORKERS = MOBILE ? 3 : 6; // files copied at once
+const MB = 1024 * 1024;
+const CHUNK = (MOBILE ? 8 : 64) * MB; // piece size for big files; multiple of 256 KB, as Google requires
+const SMALL_MAX = (MOBILE ? 8 : 16) * MB; // files up to this size go in one request
+const WORKERS = MOBILE ? 4 : 16; // files copied at once
+const MEM_BUDGET = (MOBILE ? 96 : 1024) * MB; // most file data held in memory at once
 const SCAN_PARALLEL = 8; // OneDrive folders listed at once
 const REDIRECT_URI = new URL("auth.html", location.href).href.split("?")[0];
 
@@ -503,8 +506,34 @@ async function download(f, start, end) {
 
 function addSent(f, n) { f.sent += n; run.sent += n; render(); }
 
+// Many files copy at once, so cap how much file data sits in memory: a download waits
+// until enough earlier pieces have been sent to Google. One piece may always go ahead.
+const mem = { used: 0, waiters: [] };
+async function reserve(n) {
+  while (mem.used > 0 && mem.used + n > MEM_BUDGET) await new Promise((r) => mem.waiters.push(r));
+  mem.used += n;
+}
+function release(n) {
+  mem.used -= n;
+  for (const r of mem.waiters.splice(0)) r();
+}
+// Start downloading a piece (after reserving memory for it). Call .free() once it is
+// no longer needed, whether it was used, failed or thrown away.
+function piece(f, start, end) {
+  const n = end - start;
+  let freed = false;
+  const p = (async () => { await reserve(n); return download(f, start, end); })();
+  p.catch(() => {});
+  p.free = () => { if (!freed) { freed = true; p.then(() => release(n), () => release(n)); } };
+  return p;
+}
+
 async function uploadSmall(f, meta, mime) {
-  const data = await download(f, 0, f.item.size);
+  const p = piece(f, 0, f.item.size);
+  try { return await sendSmall(f, meta, mime, await p); } finally { p.free(); }
+}
+
+async function sendSmall(f, meta, mime, data) {
   const boundary = "----od2gd" + Math.random().toString(36).slice(2);
   const body = new Blob([
     `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n`,
@@ -530,40 +559,40 @@ async function uploadLarge(f, meta, mime) {
   const confirmed = (r) => { const h = r.headers.get("Range"); return h ? Number(h.split("-")[1]) + 1 : null; };
   let offset = 0;
   // Download the next piece while the current one uploads.
-  let nextPiece = download(f, 0, Math.min(CHUNK, size));
-  for (let attempt = 0; offset < size;) {
-    if (run.stop) { nextPiece.catch(() => {}); throw new Paused(); }
-    const end = Math.min(offset + CHUNK, size);
-    const data = await nextPiece;
-    const after = Math.min(end + CHUNK, size);
-    nextPiece = end < size ? download(f, end, after) : Promise.resolve(null);
-    nextPiece.catch(() => {});
-    let r;
-    try {
-      r = await gfetch(session, { method: "PUT", headers: { "Content-Range": `bytes ${offset}-${end - 1}/${size}` }, body: data },
-        { raw: true, okStatuses: [308], retryNetwork: false });
-    } catch (e) {
-      if (e instanceof HttpError || e instanceof Fatal || attempt >= 6) throw e;
-      // Connection dropped mid-piece: ask Google how much it actually received.
-      await sleep(backoff(attempt++));
-      const s = await gfetch(session, { method: "PUT", headers: { "Content-Range": `bytes */${size}` } }, { raw: true, okStatuses: [308] });
-      if (s.status !== 308) return s.json();
-      offset = confirmed(s) ?? 0;
-      addSent(f, offset - f.sent);
-      nextPiece = download(f, offset, Math.min(offset + CHUNK, size));
-      nextPiece.catch(() => {});
-      continue;
+  let cur = null;
+  let nextPiece = piece(f, 0, Math.min(CHUNK, size));
+  const restartAt = (at) => { nextPiece.free(); nextPiece = piece(f, at, Math.min(at + CHUNK, size)); };
+  try {
+    for (let attempt = 0; offset < size;) {
+      if (run.stop) throw new Paused();
+      const end = Math.min(offset + CHUNK, size);
+      cur?.free();
+      cur = nextPiece;
+      const data = await cur;
+      nextPiece = end < size ? piece(f, end, Math.min(end + CHUNK, size)) : piece(f, 0, 0);
+      let r;
+      try {
+        r = await gfetch(session, { method: "PUT", headers: { "Content-Range": `bytes ${offset}-${end - 1}/${size}` }, body: data },
+          { raw: true, okStatuses: [308], retryNetwork: false });
+      } catch (e) {
+        if (e instanceof HttpError || e instanceof Fatal || attempt >= 6) throw e;
+        // Connection dropped mid-piece: ask Google how much it actually received.
+        await sleep(backoff(attempt++));
+        const s = await gfetch(session, { method: "PUT", headers: { "Content-Range": `bytes */${size}` } }, { raw: true, okStatuses: [308] });
+        if (s.status !== 308) return s.json();
+        offset = confirmed(s) ?? 0;
+        addSent(f, offset - f.sent);
+        restartAt(offset);
+        continue;
+      }
+      attempt = 0;
+      if (r.status !== 308) { addSent(f, size - f.sent); return r.json(); }
+      const got = confirmed(r) ?? end;
+      addSent(f, got - f.sent);
+      if (got !== end) restartAt(got); // Google kept less than we sent: re-read from where it stopped
+      offset = got;
     }
-    attempt = 0;
-    if (r.status !== 308) { addSent(f, size - f.sent); return r.json(); }
-    const got = confirmed(r) ?? end;
-    addSent(f, got - f.sent);
-    if (got !== end) { // Google kept less than we sent: re-read from where it stopped
-      nextPiece = download(f, got, Math.min(got + CHUNK, size));
-      nextPiece.catch(() => {});
-    }
-    offset = got;
-  }
+  } finally { cur?.free(); nextPiece.free(); }
   throw new Error("upload ended early");
 }
 
@@ -586,7 +615,7 @@ async function copyFile(f) {
   if (modified) meta.modifiedTime = modified;
   const mime = item.file?.mimeType || "application/octet-stream";
 
-  const res = size <= CHUNK ? await uploadSmall(f, meta, mime) : await uploadLarge(f, meta, mime);
+  const res = size <= SMALL_MAX ? await uploadSmall(f, meta, mime) : await uploadLarge(f, meta, mime);
   if (res.size !== undefined && Number(res.size) !== size) {
     throw new Error(`Google has ${res.size} bytes, expected ${size}`);
   }
