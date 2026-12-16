@@ -40,18 +40,16 @@
       <select id="source" disabled><option>Connect both accounts first</option></select>
       <label for="dest">Into this Google Drive folder</label>
       <input id="dest" type="text" value="From OneDrive" maxlength="100">
-      <button id="scan-btn" class="btn" disabled>Check what will be copied</button>
-      <div id="scan-result" class="result" hidden></div>
     </section>
 
     <section class="card" id="step-copy">
       <div class="step-head"><span class="num">4</span><h2>Copy</h2></div>
-      <button id="start-btn" class="btn primary big" disabled>Start copying</button>
+      <button id="start-btn" class="btn primary big" disabled>Connect both accounts first</button>
       <div id="progress" hidden>
         <div class="bar"><div id="bar-fill"></div></div>
         <p id="progress-text" class="status"></p>
         <ul id="current" class="current"></ul>
-        <p class="hint" id="keep-open">Keep this tab open until it finishes. If it stops (closed tab, lost connection, laptop asleep), open this page again and press Start: it carries on where it left off.</p>
+        <p class="hint" id="keep-open">Keep this tab open until it finishes. If it stops (closed tab, lost connection, laptop asleep), open this page again, sign in and press Start: files already copied are skipped.</p>
       </div>
       <details id="failed-box" hidden><summary id="failed-sum"></summary><ul id="failed-list"></ul></details>
       <details id="skipped-box" hidden><summary id="skipped-sum"></summary><ul id="skipped-list"></ul></details>

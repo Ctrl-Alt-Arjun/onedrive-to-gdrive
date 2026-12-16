@@ -60,12 +60,11 @@ Then open <http://localhost:8080>.
 
 1. Open **SITE** on a computer if possible. Phones work too, but keep the screen on and the page open.
 2. Press **Sign in to OneDrive**, then **Sign in to Google**. If the browser blocks the pop-up, allow pop-ups for the site.
-3. Press **Check what will be copied**. It shows how much will be copied and whether it fits in Google Drive.
-4. Press **Start copying** and leave the tab open. On a computer, keep it plugged in.
-5. About once an hour, Google asks to confirm. A yellow bar appears at the top: press **Continue with Google**.
-6. If it stops, just open the page again and repeat steps 2–4. It picks up where it left off.
+3. Press **Start copying** and leave the tab open. Copying begins straight away while it keeps finding files. On a computer, keep it plugged in.
+4. About once an hour, Google asks to confirm. A yellow bar appears at the top: press **Continue with Google**.
+5. If it stops, just open the page again, sign in and press Start. Files already copied are skipped.
 
-Free Google accounts have 15 GB. Step 3 warns you if it won't fit.
+How long it takes depends on your internet **upload** speed, because every file passes through your browser: roughly 1 TB per day at 100 Mbps. Google also limits each account to **750 GB of uploads per day**. If you hit that, the page says so; press Resume the next day. Free Google accounts have 15 GB of space.
 
 ---
 

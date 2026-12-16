@@ -2,7 +2,7 @@
 /*
  * OneDrive -> Google Drive copier that runs entirely in the browser.
  * Microsoft: OAuth 2 authorization code + PKCE (SPA). Google: Identity Services token client.
- * Files are streamed in 8 MB pieces: download a range from OneDrive, upload it to Google.
+ * Files are streamed in 8-16 MB pieces: download a range from OneDrive, upload it to Google.
  * Progress is kept in IndexedDB so a closed tab can resume.
  */
 
@@ -14,8 +14,10 @@ const G_SCOPE = "https://www.googleapis.com/auth/drive.file";
 const G_API = "https://www.googleapis.com/drive/v3";
 const G_UPLOAD = "https://www.googleapis.com/upload/drive/v3/files";
 const FOLDER_MIME = "application/vnd.google-apps.folder";
-const CHUNK = 8 * 1024 * 1024; // multiple of 256 KB, as Google requires
-const WORKERS = 3;
+const MOBILE = matchMedia("(pointer: coarse)").matches;
+const CHUNK = (MOBILE ? 8 : 16) * 1024 * 1024; // multiple of 256 KB, as Google requires
+const WORKERS = MOBILE ? 3 : 6; // files copied at once
+const SCAN_PARALLEL = 8; // OneDrive folders listed at once
 const REDIRECT_URI = new URL("auth.html", location.href).href.split("?")[0];
 
 const $ = (id) => document.getElementById(id);
@@ -271,7 +273,10 @@ async function gfetch(url, opts = {}, { raw = false, okStatuses = [], retryNetwo
     } catch {}
     if (r.status === 401 && attempt < 3) { g.expires = 0; continue; }
     if (reason === "storageQuotaExceeded" || /quota/i.test(reason) && /storage/i.test(msg)) {
-      throw new Fatal("Your Google Drive is full. Free up space or buy more storage, then press Start again.");
+      throw new Fatal("Your Google Drive is full. Free up space or buy more storage, then press Resume.");
+    }
+    if (/uploadLimit|dailyLimit/i.test(reason) || /upload limit|750/i.test(msg)) {
+      throw new Fatal("Google's daily upload limit (750 GB per account per day) has been reached. Come back in 24 hours and press Resume: it continues where it stopped.");
     }
     const retryable = r.status === 429 || r.status >= 500 ||
       (r.status === 403 && /rateLimit|userRateLimit|backendError/i.test(reason));
@@ -333,6 +338,10 @@ const store = {
   },
   get(k) { return this.db ? this._req("readonly", (s) => s.get(k)) : Promise.resolve(this.mem.get(k)); },
   set(k, v) { return this.db ? this._req("readwrite", (s) => s.put(v, k)) : (this.mem.set(k, v), Promise.resolve()); },
+  keys(p) {
+    if (!this.db) return Promise.resolve([...this.mem.keys()].filter((k) => k.startsWith(p)));
+    return this._req("readonly", (s) => s.getAllKeys(IDBKeyRange.bound(p, p + "\uffff")));
+  },
   clearPrefix(p) {
     if (!this.db) { for (const k of this.mem.keys()) if (k.startsWith(p)) this.mem.delete(k); return Promise.resolve(); }
     return this._req("readwrite", (s) => s.delete(IDBKeyRange.bound(p, p + "￿")));
@@ -340,43 +349,77 @@ const store = {
 };
 
 // ----------------------------------------------------------------------------- copying
+// Finding files and copying them run at the same time: the folder scan feeds a queue
+// that the copy workers drain, so copying starts within seconds.
 
 const run = {
-  scope: null, rootGid: null, files: [], skipped: [], doneBefore: 0, total: 0, sent: 0,
-  done: 0, failed: [], running: false, stop: false, folders: new Map(), newFolders: new Set(),
+  scope: null, rootGid: null, files: [], pending: [], cursor: 0, waiters: [],
+  skipped: [], doneBefore: 0, total: 0, sent: 0, done: 0, failed: [],
+  running: false, stop: false, scanning: false, scanDone: false, foldersSeen: 0,
+  folders: new Map(), newFolders: new Set(), listings: new Map(),
   startedAt: 0, sentAtStart: 0, active: new Set(),
 };
 
-async function scan(sourceId, onProgress) {
-  const root = { id: sourceId, isRoot: true };
-  const files = [], skipped = [];
-  let doneBefore = 0, folders = 0;
-  const stack = [{ node: root, path: "" }];
-  while (stack.length) {
-    const { node, path } = stack.pop();
-    folders++;
-    let url = `/me/drive/items/${node.id}/children?$top=200`;
+function wake() { for (const r of run.waiters.splice(0)) r(); }
+
+function addFile(f) {
+  run.files.push(f);
+  run.pending.push(f);
+  run.total += f.item.size || 0;
+  wake();
+}
+
+async function scan(sourceId) {
+  run.scanning = true;
+  run.scanDone = false;
+  const prefix = `${run.scope}:f:`;
+  const doneIds = new Set((await store.keys(prefix)).map((k) => k.slice(prefix.length)));
+  const folderQ = [{ node: { id: sourceId, isRoot: true }, path: "" }];
+  let active = 0;
+
+  async function listFolder({ node, path }) {
+    let url = `/me/drive/items/${node.id}/children?$top=999`;
     try {
       while (url) {
         const data = await graph(url);
+        const listedAt = Date.now();
         for (const it of data.value || []) {
           const p = path + it.name;
-          if (it.remoteItem) skipped.push({ path: p, why: "shared with you by someone else" });
-          else if (it.package) skipped.push({ path: p, why: "OneNote notebook – export it from OneNote" });
-          else if (it.folder) stack.push({ node: { id: it.id, name: it.name, parent: node }, path: p + "/" });
+          if (it.remoteItem) run.skipped.push({ path: p, why: "shared with you by someone else" });
+          else if (it.package) run.skipped.push({ path: p, why: "OneNote notebook – export it from OneNote" });
+          else if (it.folder) { folderQ.push({ node: { id: it.id, name: it.name, parent: node }, path: p + "/" }); pump(); }
           else if (it.file) {
-            if (await store.get(`${run.scope}:f:${it.id}`)) doneBefore++;
-            else files.push({ item: it, parent: node, path: p, sent: 0 });
-          } else skipped.push({ path: p, why: "not a regular file" });
+            if (doneIds.has(it.id)) run.doneBefore++;
+            else addFile({ item: it, parent: node, path: p, sent: 0, dl: it["@microsoft.graph.downloadUrl"], dlAt: listedAt });
+          } else run.skipped.push({ path: p, why: "not a regular file" });
         }
         url = data["@odata.nextLink"];
-        onProgress(folders, files.length + doneBefore);
+        render();
       }
     } catch (e) {
-      skipped.push({ path: path || "/", why: `couldn't open this folder (${e.message})` });
+      run.skipped.push({ path: path || "/", why: `couldn't open this folder (${e.message})` });
+    }
+    run.foldersSeen++;
+  }
+
+  let finish;
+  const finished = new Promise((r) => { finish = r; });
+  function pump() {
+    while (active < SCAN_PARALLEL && folderQ.length) {
+      active++;
+      listFolder(folderQ.shift()).finally(() => {
+        active--;
+        if (!active && !folderQ.length) finish();
+        else pump();
+      });
     }
   }
-  return { files, skipped, doneBefore };
+  pump();
+  await finished;
+  run.scanning = false;
+  run.scanDone = true;
+  wake();
+  render();
 }
 
 function ensureFolder(node) {
@@ -396,6 +439,31 @@ function ensureFolder(node) {
     })();
     p.catch(() => run.folders.delete(node.id));
     run.folders.set(node.id, p);
+  }
+  return p;
+}
+
+// Files already in a Google folder (from an earlier, interrupted run): one listing per folder.
+function existingFiles(parentGid) {
+  let p = run.listings.get(parentGid);
+  if (!p) {
+    p = (async () => {
+      const m = new Map();
+      let pageToken = "";
+      do {
+        const params = {
+          q: `'${parentGid}' in parents and trashed = false and mimeType != '${FOLDER_MIME}'`,
+          fields: "nextPageToken,files(id,name,size)", pageSize: "1000", spaces: "drive",
+        };
+        if (pageToken) params.pageToken = pageToken;
+        const res = await gfetch(`${G_API}/files?` + new URLSearchParams(params));
+        for (const f of res.files || []) m.set(`${f.name}\u0000${f.size}`, f.id);
+        pageToken = res.nextPageToken || "";
+      } while (pageToken);
+      return m;
+    })();
+    p.catch(() => run.listings.delete(parentGid));
+    run.listings.set(parentGid, p);
   }
   return p;
 }
@@ -461,10 +529,15 @@ async function uploadLarge(f, meta, mime) {
 
   const confirmed = (r) => { const h = r.headers.get("Range"); return h ? Number(h.split("-")[1]) + 1 : null; };
   let offset = 0;
+  // Download the next piece while the current one uploads.
+  let nextPiece = download(f, 0, Math.min(CHUNK, size));
   for (let attempt = 0; offset < size;) {
-    if (run.stop) throw new Paused();
+    if (run.stop) { nextPiece.catch(() => {}); throw new Paused(); }
     const end = Math.min(offset + CHUNK, size);
-    const data = await download(f, offset, end);
+    const data = await nextPiece;
+    const after = Math.min(end + CHUNK, size);
+    nextPiece = end < size ? download(f, end, after) : Promise.resolve(null);
+    nextPiece.catch(() => {});
     let r;
     try {
       r = await gfetch(session, { method: "PUT", headers: { "Content-Range": `bytes ${offset}-${end - 1}/${size}` }, body: data },
@@ -475,16 +548,21 @@ async function uploadLarge(f, meta, mime) {
       await sleep(backoff(attempt++));
       const s = await gfetch(session, { method: "PUT", headers: { "Content-Range": `bytes */${size}` } }, { raw: true, okStatuses: [308] });
       if (s.status !== 308) return s.json();
-      const got = confirmed(s) ?? 0;
-      addSent(f, got - f.sent);
-      offset = got;
+      offset = confirmed(s) ?? 0;
+      addSent(f, offset - f.sent);
+      nextPiece = download(f, offset, Math.min(offset + CHUNK, size));
+      nextPiece.catch(() => {});
       continue;
     }
     attempt = 0;
     if (r.status !== 308) { addSent(f, size - f.sent); return r.json(); }
-    const next = confirmed(r) ?? end;
-    addSent(f, next - f.sent);
-    offset = next;
+    const got = confirmed(r) ?? end;
+    addSent(f, got - f.sent);
+    if (got !== end) { // Google kept less than we sent: re-read from where it stopped
+      nextPiece = download(f, got, Math.min(got + CHUNK, size));
+      nextPiece.catch(() => {});
+    }
+    offset = got;
   }
   throw new Error("upload ended early");
 }
@@ -494,11 +572,10 @@ async function copyFile(f) {
   const size = item.size || 0;
   const parentGid = await ensureFolder(f.parent);
 
-  // Skip files already there (e.g. uploaded just before the tab was closed).
   if (!run.newFolders.has(parentGid)) {
-    const same = (await gFind(item.name, parentGid, false)).find((x) => Number(x.size) === size);
-    if (same) {
-      await store.set(`${run.scope}:f:${item.id}`, same.id);
+    const id = (await existingFiles(parentGid)).get(`${item.name}\u0000${size}`);
+    if (id) {
+      await store.set(`${run.scope}:f:${item.id}`, id);
       addSent(f, size - f.sent);
       return;
     }
@@ -530,22 +607,59 @@ async function keepAwake(on) {
 document.addEventListener("visibilitychange", () => { if (run.running) keepAwake(true); });
 window.addEventListener("beforeunload", (e) => { if (run.running) { e.preventDefault(); e.returnValue = ""; } });
 
+async function prepare() {
+  const dest = $("dest").value.trim();
+  if (!dest) throw new Error("Please give the Google Drive folder a name.");
+  const scope = `${ms.user.id}|${g.email}|${dest}`;
+  // Find or create the destination folder; forget old progress if it was deleted.
+  let rootGid = await store.get(`${scope}:root`);
+  if (!rootGid || !(await gFolderAlive(rootGid))) {
+    await store.clearPrefix(`${scope}:`);
+    const found = await gFind(dest, "root", true);
+    if (found.length) rootGid = found[0].id;
+    else { rootGid = await gCreateFolder(dest, null); run.newFolders.add(rootGid); }
+    await store.set(`${scope}:root`, rootGid);
+  }
+  run.scope = scope;
+  run.rootGid = rootGid;
+  scan($("source").value).catch((e) => showError(`Couldn't look through OneDrive: ${e.message}`));
+}
+
+async function nextFile() {
+  for (;;) {
+    if (run.stop) return null;
+    if (run.cursor < run.pending.length) return run.pending[run.cursor++];
+    if (run.scanDone) return null;
+    await new Promise((r) => run.waiters.push(r));
+  }
+}
+
 async function startCopy() {
+  showError("");
   run.running = true;
   run.stop = false;
+  render();
+  try {
+    if (!run.scope) await prepare();
+  } catch (e) {
+    run.running = false;
+    run.scope = null;
+    showError(e.message);
+    render();
+    return;
+  }
   run.failed = [];
   run.startedAt = Date.now();
-  run.sentAtStart = run.sent;
   for (const f of run.files) if (!f.done) { run.sent -= f.sent; f.sent = 0; }
-  const queue = run.files.filter((f) => !f.done);
-  let next = 0;
+  run.sentAtStart = run.sent;
+  run.pending = run.files.filter((f) => !f.done);
+  run.cursor = 0;
   keepAwake(true);
   render();
 
   let fatal = null;
   const worker = async () => {
-    while (!run.stop && next < queue.length) {
-      const f = queue[next++];
+    for (let f; (f = await nextFile());) {
       run.active.add(f);
       render();
       try {
@@ -556,7 +670,7 @@ async function startCopy() {
         run.sent -= f.sent;
         f.sent = 0;
         if (e instanceof Paused) { /* picked up again next Start */ }
-        else if (e instanceof Fatal) { fatal = e; run.stop = true; }
+        else if (e instanceof Fatal) { fatal = e; run.stop = true; wake(); }
         else run.failed.push({ path: f.path, why: e.message });
       } finally {
         run.active.delete(f);
@@ -570,7 +684,6 @@ async function startCopy() {
   render();
   if (fatal) showError(fatal.message);
 }
-
 // ------------------------------------------------------------------------------------ UI
 
 function showError(msg) {
@@ -600,34 +713,38 @@ function render() {
     const ready = !!(ms.user && g.email);
     $("step-ms").classList.toggle("done", !!ms.user);
     $("step-g").classList.toggle("done", !!g.email);
-    const busy = run.running || run.scanning;
-    $("source").disabled = !ready || busy;
-    $("dest").disabled = !ready || busy;
-    $("scan-btn").disabled = !ready || busy;
+    $("source").disabled = !ready || run.running;
+    $("dest").disabled = !ready || run.running;
 
-    const remaining = run.files.filter((f) => !f.done).length;
+    const remaining = run.files.length - run.done;
+    const finished = run.scanDone && !run.running && remaining === 0;
     const startBtn = $("start-btn");
-    startBtn.disabled = run.scanning || !run.scope || (!run.running && remaining === 0) || (run.running && run.stop);
-    startBtn.textContent = run.scanning ? "Checking your files first… please wait"
-      : !run.scope ? "Press “Check what will be copied” first"
+    startBtn.disabled = !ready || finished || (run.running && run.stop);
+    startBtn.textContent = !ready ? "Connect both accounts first"
       : run.running ? (run.stop ? "Pausing after current files…" : "Pause")
-      : run.done || run.failed.length ? (remaining ? `Resume (${remaining} files left)` : "All done") : "Start copying";
+      : finished ? "All done"
+      : run.scope ? `Resume${run.scanDone ? ` (${remaining} files left)` : ""}` : "Start copying";
 
-    if (!run.scope || run.scanning) return;
+    if (!run.scope) { $("progress").hidden = true; return; }
     $("progress").hidden = false;
-    const pct = run.total ? (run.sent / run.total) * 100 : (remaining ? 0 : 100);
+    const pct = run.total ? (run.sent / run.total) * 100 : finished ? 100 : 0;
     $("bar-fill").style.width = `${Math.min(100, pct)}%`;
 
-    let text = `${run.done} of ${run.files.length} files copied · ${human(run.sent)} of ${human(run.total)}`;
+    const found = run.scanDone ? "" : ` · still finding files (${run.files.length + run.doneBefore} so far)`;
+    let text = `${run.done} of ${run.files.length} files copied · ${human(run.sent)} of ${human(run.total)}${found}`;
     if (run.running) {
       const secs = (Date.now() - run.startedAt) / 1000;
       const rate = (run.sent - run.sentAtStart) / Math.max(secs, 1);
-      if (secs > 10 && rate > 0) text += ` · ${human(rate)}/s · about ${duration((run.total - run.sent) / rate)} left`;
-    } else if (!remaining && run.files.length) {
+      if (secs > 10 && rate > 0) {
+        text += ` · ${human(rate)}/s`;
+        if (run.scanDone) text += ` · about ${duration((run.total - run.sent) / rate)} left`;
+      }
+    } else if (finished) {
       text = `Finished! All ${run.files.length + run.doneBefore} files are in Google Drive in “${$("dest").value}”.`;
     } else if (run.failed.length) {
       text += ` · ${run.failed.length} couldn't be copied (see below). Press Resume to try them again.`;
     }
+    if (run.doneBefore && !finished) text += ` · ${run.doneBefore} already copied earlier`;
     $("progress-text").textContent = text;
     $("current").replaceChildren(...[...run.active].map((f) => {
       const li = document.createElement("li");
@@ -677,58 +794,13 @@ async function afterGoogleConnected() {
 
 function resetRun() {
   if (run.running) return;
-  Object.assign(run, { scope: null, files: [], skipped: [], doneBefore: 0, total: 0, sent: 0, done: 0, failed: [], folders: new Map(), newFolders: new Set() });
-  $("scan-result").hidden = true;
-  $("progress").hidden = true;
+  Object.assign(run, {
+    scope: null, files: [], pending: [], cursor: 0, skipped: [], doneBefore: 0, total: 0, sent: 0,
+    done: 0, failed: [], scanning: false, scanDone: false, foldersSeen: 0,
+    folders: new Map(), newFolders: new Set(), listings: new Map(),
+  });
   $("failed-box").hidden = true;
   $("skipped-box").hidden = true;
-  render();
-}
-
-async function onScan() {
-  const dest = $("dest").value.trim();
-  if (!dest) { showError("Please give the Google Drive folder a name."); return; }
-  showError("");
-  resetRun();
-  const btn = $("scan-btn"), out = $("scan-result");
-  btn.disabled = true;
-  run.scanning = true;
-  render();
-  out.hidden = false;
-  out.textContent = "Looking through your OneDrive…";
-  try {
-    run.scope = null;
-    const scope = `${ms.user.id}|${g.email}|${dest}`;
-    // Find or create the destination folder; forget old progress if it was deleted.
-    let rootGid = await store.get(`${scope}:root`);
-    if (!rootGid || !(await gFolderAlive(rootGid))) {
-      await store.clearPrefix(`${scope}:`);
-      const found = await gFind(dest, "root", true);
-      rootGid = found.length ? found[0].id : await gCreateFolder(dest, null);
-      await store.set(`${scope}:root`, rootGid);
-    }
-    run.scope = scope;
-    run.rootGid = rootGid;
-
-    const res = await scan($("source").value, (folders, files) => {
-      out.textContent = `Looking through your OneDrive… ${folders} folders, ${files} files so far`;
-    });
-    Object.assign(run, res);
-    run.total = res.files.reduce((s, f) => s + (f.item.size || 0), 0);
-
-    out.replaceChildren();
-    const line = (text, cls) => { const p = document.createElement("p"); p.textContent = text; if (cls) p.className = cls; out.append(p); };
-    line(`${res.files.length} files to copy (${human(run.total)}).`);
-    if (res.doneBefore) line(`${res.doneBefore} files were already copied earlier and will be skipped.`);
-    if (res.skipped.length) line(`${res.skipped.length} items can't be copied (listed under step 4).`);
-    const free = g.quota?.limit ? g.quota.limit - g.quota.usage : Infinity;
-    if (run.total > free) line(`Not enough space: your Google Drive has ${human(free)} free. Free up space or choose a smaller folder.`, "warn");
-    if (!res.files.length) line("Nothing left to copy.");
-  } catch (e) {
-    run.scope = null;
-    out.textContent = `Couldn't check your files: ${e.message}`;
-  }
-  run.scanning = false;
   render();
 }
 
@@ -745,9 +817,8 @@ function wire() {
   };
   $("source").onchange = resetRun;
   $("dest").oninput = resetRun;
-  $("scan-btn").onclick = onScan;
   $("start-btn").onclick = () => {
-    if (run.running) { run.stop = true; render(); }
+    if (run.running) { run.stop = true; wake(); render(); }
     else startCopy();
   };
   setInterval(() => { if (run.running) render(); }, 2000);
@@ -783,6 +854,6 @@ async function boot() {
 }
 
 // Exposed only so the page can be tested with fake services.
-window.__od2gd = { ms, g, run, store, scan, copyFile, startCopy, gfetch, graph };
+window.__od2gd = { ms, g, run, store, copyFile, startCopy, gfetch, graph };
 
 boot();
