@@ -369,12 +369,12 @@ function addFile(f) {
   wake();
 }
 
-async function scan(sourceId) {
+async function scan(startNodes) {
   run.scanning = true;
   run.scanDone = false;
   const prefix = `${run.scope}:f:`;
   const doneIds = new Set((await store.keys(prefix)).map((k) => k.slice(prefix.length)));
-  const folderQ = [{ node: { id: sourceId, isRoot: true }, path: "" }];
+  const folderQ = startNodes.map((node) => ({ node, path: pathOf(node) }));
   let active = 0;
 
   async function listFolder({ node, path }) {
@@ -622,7 +622,7 @@ async function prepare() {
   }
   run.scope = scope;
   run.rootGid = rootGid;
-  scan($("source").value).catch((e) => showError(`Couldn't look through OneDrive: ${e.message}`));
+  scan(chosenFolders()).catch((e) => showError(`Couldn't look through OneDrive: ${e.message}`));
 }
 
 async function nextFile() {
@@ -684,6 +684,145 @@ async function startCopy() {
   render();
   if (fatal) showError(fatal.message);
 }
+// ------------------------------------------------------------------------ folder picker
+// A tree of OneDrive folders, loaded as they are opened. Ticked folders are copied with
+// their full path, e.g. Pictures/2019 -> <dest>/Pictures/2019.
+
+const picker = { root: null, selected: new Set(), nodes: [] };
+
+function pathOf(node) {
+  const parts = [];
+  for (let n = node; n && !n.isRoot; n = n.parent) parts.unshift(n.name);
+  return parts.length ? parts.join("/") + "/" : "";
+}
+
+function isInside(node, ancestor) {
+  for (let n = node.parent; n; n = n.parent) if (n === ancestor) return true;
+  return false;
+}
+
+// A folder is covered when a folder above it (not "Everything") is ticked.
+function covered(node) {
+  for (let n = node.parent; n && !n.isRoot; n = n.parent) if (picker.selected.has(n)) return true;
+  return false;
+}
+
+async function loadFolders(node) {
+  if (node.children) return node.children;
+  const kids = [];
+  let url = `/me/drive/items/${node.id}/children?$top=999&$select=id,name,folder,package,remoteItem`;
+  while (url) {
+    const d = await graph(url);
+    for (const k of d.value || []) {
+      if (k.folder && !k.package && !k.remoteItem) kids.push({ id: k.id, name: k.name, parent: node, count: k.folder.childCount });
+    }
+    url = d["@odata.nextLink"];
+  }
+  kids.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
+  node.children = kids;
+  return kids;
+}
+
+function pickerRow(node, depth) {
+  const wrap = document.createElement("div");
+  const row = document.createElement("div");
+  row.className = "row";
+  row.style.paddingLeft = `${8 + depth * 20}px`;
+
+  const tw = document.createElement("button");
+  tw.type = "button";
+  tw.className = "twisty";
+  tw.textContent = "▸";
+  tw.setAttribute("aria-label", `Show folders inside ${node.name}`);
+  if (node.isRoot || node.count === 0) tw.style.visibility = "hidden";
+
+  const lab = document.createElement("label");
+  const cb = document.createElement("input");
+  cb.type = "checkbox";
+  const name = document.createElement("span");
+  name.textContent = node.isRoot ? "Everything in OneDrive" : `📁 ${node.name}`;
+  if (node.isRoot) name.className = "everything";
+  lab.append(cb, name);
+  row.append(tw, lab);
+
+  const kidsBox = document.createElement("div");
+  kidsBox.hidden = true;
+  wrap.append(row, kidsBox);
+  node.cb = cb;
+  picker.nodes.push(node);
+
+  cb.onchange = () => toggleFolder(node, cb.checked);
+  tw.onclick = async () => {
+    if (!kidsBox.hidden) { kidsBox.hidden = true; tw.textContent = "▸"; return; }
+    tw.textContent = "…";
+    try {
+      const kids = await loadFolders(node);
+      if (!kidsBox.childElementCount) {
+        if (!kids.length) {
+          const empty = document.createElement("div");
+          empty.className = "row empty";
+          empty.style.paddingLeft = `${8 + (depth + 1) * 20 + 30}px`;
+          empty.textContent = "No folders inside (its files are copied when you tick it)";
+          kidsBox.append(empty);
+        } else {
+          kidsBox.append(...kids.map((k) => pickerRow(k, depth + 1)));
+        }
+      }
+      kidsBox.hidden = false;
+      tw.textContent = "▾";
+      syncPicker();
+    } catch (e) {
+      tw.textContent = "▸";
+      showError(`Couldn't open ${node.name}: ${e.message}`);
+    }
+  };
+  return wrap;
+}
+
+function toggleFolder(node, on) {
+  if (on) {
+    if (node.isRoot) picker.selected.clear();
+    else {
+      picker.selected.delete(picker.root);
+      for (const s of [...picker.selected]) if (isInside(s, node)) picker.selected.delete(s);
+    }
+    picker.selected.add(node);
+  } else {
+    picker.selected.delete(node);
+  }
+  resetRun();
+  syncPicker();
+}
+
+function chosenFolders() {
+  return [...picker.selected];
+}
+
+function syncPicker() {
+  for (const n of picker.nodes) {
+    const c = covered(n);
+    n.cb.checked = picker.selected.has(n) || c;
+    n.cb.disabled = c || run.running;
+  }
+  const chosen = chosenFolders();
+  const out = $("picked");
+  if (!chosen.length) out.textContent = "Tick the folders you want to copy. Use ▸ to look inside a folder.";
+  else if (chosen.includes(picker.root)) out.textContent = "Copying everything in your OneDrive.";
+  else out.textContent = `Copying ${chosen.length} folder${chosen.length > 1 ? "s" : ""}: ` +
+    chosen.map((n) => pathOf(n).slice(0, -1)).sort().join(", ");
+}
+
+async function buildPicker(rootId) {
+  picker.root = { id: rootId, isRoot: true, name: "OneDrive" };
+  picker.selected = new Set([picker.root]);
+  picker.nodes = [];
+  const box = $("picker");
+  box.replaceChildren(pickerRow(picker.root, 0));
+  const kids = await loadFolders(picker.root);
+  box.append(...kids.map((k) => pickerRow(k, 0)));
+  syncPicker();
+}
+
 // ------------------------------------------------------------------------------------ UI
 
 function showError(msg) {
@@ -713,14 +852,16 @@ function render() {
     const ready = !!(ms.user && g.email);
     $("step-ms").classList.toggle("done", !!ms.user);
     $("step-g").classList.toggle("done", !!g.email);
-    $("source").disabled = !ready || run.running;
+    syncPicker();
     $("dest").disabled = !ready || run.running;
 
     const remaining = run.files.length - run.done;
     const finished = run.scanDone && !run.running && remaining === 0;
     const startBtn = $("start-btn");
-    startBtn.disabled = !ready || finished || (run.running && run.stop);
+    const nothing = !run.running && !run.scope && !picker.selected.size;
+    startBtn.disabled = !ready || nothing || finished || (run.running && run.stop);
     startBtn.textContent = !ready ? "Connect both accounts first"
+      : nothing ? "Tick at least one folder above"
       : run.running ? (run.stop ? "Pausing after current files…" : "Pause")
       : finished ? "All done"
       : run.scope ? `Resume${run.scanDone ? ` (${remaining} files left)` : ""}` : "Start copying";
@@ -758,10 +899,9 @@ function render() {
 }
 
 async function afterMsConnected() {
-  const [me, root, kids] = await Promise.all([
+  const [me, root] = await Promise.all([
     graph("/me?$select=id,displayName,userPrincipalName"),
     graph("/me/drive/root?$select=id"),
-    graph("/me/drive/root/children?$top=999&$select=id,name,folder,package,remoteItem"),
   ]);
   ms.user = me;
   const who = me.displayName || me.userPrincipalName || "your account";
@@ -770,10 +910,7 @@ async function afterMsConnected() {
   $("ms-btn").textContent = "Use a different account";
   $("ms-btn").classList.remove("primary");
 
-  const sel = $("source");
-  const opts = [new Option("Everything in OneDrive", root.id)];
-  for (const k of kids.value || []) if (k.folder && !k.package && !k.remoteItem) opts.push(new Option(`📁 ${k.name}`, k.id));
-  sel.replaceChildren(...opts);
+  await buildPicker(root.id);
   resetRun();
 }
 
@@ -815,7 +952,6 @@ function wire() {
     try { await g.signIn(g.email ? "select_account" : ""); await afterGoogleConnected(); }
     catch (e) { showError(`Google sign-in didn't finish: ${e.message}`); }
   };
-  $("source").onchange = resetRun;
   $("dest").oninput = resetRun;
   $("start-btn").onclick = () => {
     if (run.running) { run.stop = true; wake(); render(); }

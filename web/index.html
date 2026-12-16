@@ -36,8 +36,9 @@
 
     <section class="card" id="step-pick">
       <div class="step-head"><span class="num">3</span><h2>Choose what to copy</h2></div>
-      <label for="source">From OneDrive</label>
-      <select id="source" disabled><option>Connect both accounts first</option></select>
+      <label>From OneDrive</label>
+      <div id="picker" class="picker" role="group" aria-label="OneDrive folders"><p class="row empty">Connect OneDrive to see your folders.</p></div>
+      <p id="picked" class="hint"></p>
       <label for="dest">Into this Google Drive folder</label>
       <input id="dest" type="text" value="From OneDrive" maxlength="100">
     </section>
